@@ -1,0 +1,34 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# State backups created by scripts (never commit these)
+state_backups/
+/tmp/tf_incident_state.env
+
+# Secrets — never commit
+*.pem
+*.key
+*.p12
+terraform.tfvars
+*.auto.tfvars
+!example.tfvars
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp

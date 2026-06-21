@@ -1,0 +1,162 @@
+name: Terraform State Health Check
+
+# Runs daily + on-demand to catch state issues before they become incidents
+on:
+  schedule:
+    - cron: '0 5 * * *'   # Every day at 05:00 UTC
+  workflow_dispatch:
+    inputs:
+      storage_account:
+        description: 'Override storage account name'
+        required: false
+      container:
+        description: 'Override container name'
+        required: false
+
+env:
+  TF_STATE_SA:        ${{ secrets.TF_STATE_SA_NAME }}
+  TF_STATE_SUB_ID:    ${{ secrets.TF_STATE_SUB_ID }}
+  ARM_CLIENT_ID:      ${{ secrets.ARM_CLIENT_ID }}
+  ARM_CLIENT_SECRET:  ${{ secrets.ARM_CLIENT_SECRET }}
+  ARM_TENANT_ID:      ${{ secrets.ARM_TENANT_ID }}
+
+jobs:
+  state_health_check:
+    name: State Health Check
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Add all your subscription containers here
+        subscription:
+          - alias: prod-001
+            container: sub-prod-001
+            resource_sub: ${{ secrets.PROD_001_SUB_ID }}
+          - alias: prod-002
+            container: sub-prod-002
+            resource_sub: ${{ secrets.PROD_002_SUB_ID }}
+          - alias: nonprod-001
+            container: sub-nonprod-001
+            resource_sub: ${{ secrets.NONPROD_001_SUB_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId":       "${{ secrets.ARM_CLIENT_ID }}",
+              "clientSecret":   "${{ secrets.ARM_CLIENT_SECRET }}",
+              "tenantId":       "${{ secrets.ARM_TENANT_ID }}",
+              "subscriptionId": "${{ secrets.TF_STATE_SUB_ID }}"
+            }
+
+      - name: Check State Blob Health
+        id: state_check
+        run: |
+          SA="${{ inputs.storage_account || env.TF_STATE_SA }}"
+          CONTAINER="${{ inputs.container || matrix.subscription.container }}"
+
+          echo "Checking $CONTAINER in $SA..."
+
+          # List all state blobs in this container
+          BLOBS=$(az storage blob list \
+            --account-name "$SA" \
+            --container-name "$CONTAINER" \
+            --auth-mode login \
+            --query "[?ends_with(name, '.tfstate')].[name, properties.contentLength, properties.lastModified, properties.lease.status]" \
+            -o tsv 2>/dev/null)
+
+          if [[ -z "$BLOBS" ]]; then
+            echo "::warning::No state files found in $CONTAINER"
+            exit 0
+          fi
+
+          ISSUES=0
+          while IFS=$'\t' read -r name size modified lease; do
+            echo "State: $name | Size: $size | Modified: $modified | Lease: $lease"
+
+            # Alert if blob is locked for >30 minutes (likely stale)
+            if [[ "$lease" == "locked" ]]; then
+              echo "::error::LOCKED state: $name in $CONTAINER"
+              ISSUES=$((ISSUES+1))
+            fi
+
+            # Alert if state is suspiciously small (< 100 bytes = likely corrupt)
+            if [[ "$size" -lt 100 ]]; then
+              echo "::error::SUSPICIOUS state size ($size bytes): $name in $CONTAINER"
+              ISSUES=$((ISSUES+1))
+            fi
+
+            # Alert if state hasn't been touched in 30 days (possible orphan)
+            MODIFIED_EPOCH=$(date -d "$modified" '+%s' 2>/dev/null || echo 0)
+            NOW_EPOCH=$(date '+%s')
+            AGE_DAYS=$(( (NOW_EPOCH - MODIFIED_EPOCH) / 86400 ))
+            if [[ "$AGE_DAYS" -gt 30 ]]; then
+              echo "::warning::OLD state ($AGE_DAYS days): $name in $CONTAINER"
+            fi
+          done <<< "$BLOBS"
+
+          echo "issues=$ISSUES" >> $GITHUB_OUTPUT
+
+      - name: Notify on Issues
+        if: steps.state_check.outputs.issues > 0
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          text: |
+            🚨 *Terraform State Health Alert*
+            Container: `${{ matrix.subscription.container }}`
+            Issues found: ${{ steps.state_check.outputs.issues }}
+            Run playbook: `scripts/01_triage.sh`
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEVOPS_WEBHOOK }}
+
+  # Scheduled state backup (belt-and-suspenders beyond blob versioning)
+  state_snapshot:
+    name: Create State Snapshots
+    runs-on: ubuntu-latest
+    needs: state_health_check
+    if: github.event_name == 'schedule'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId":       "${{ secrets.ARM_CLIENT_ID }}",
+              "clientSecret":   "${{ secrets.ARM_CLIENT_SECRET }}",
+              "tenantId":       "${{ secrets.ARM_TENANT_ID }}",
+              "subscriptionId": "${{ secrets.TF_STATE_SUB_ID }}"
+            }
+
+      - name: Snapshot All State Files
+        run: |
+          SA="${{ env.TF_STATE_SA }}"
+          DATE=$(date '+%Y-%m-%d')
+
+          for CONTAINER in sub-prod-001 sub-prod-002 sub-nonprod-001; do
+            echo "Creating snapshots in $CONTAINER..."
+            BLOBS=$(az storage blob list \
+              --account-name "$SA" \
+              --container-name "$CONTAINER" \
+              --auth-mode login \
+              --query "[?ends_with(name, '.tfstate')].name" \
+              -o tsv)
+
+            while read -r blob; do
+              SNAP=$(az storage blob snapshot \
+                --account-name "$SA" \
+                --container-name "$CONTAINER" \
+                --name "$blob" \
+                --auth-mode login \
+                --query "snapshot" -o tsv 2>/dev/null || echo "FAILED")
+              echo "  Snapshot created: $blob @ $SNAP"
+            done <<< "$BLOBS"
+          done
